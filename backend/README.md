@@ -1,78 +1,77 @@
-# Gitea Issue Tracker Backend
+﻿# Gitea Issue Tracker Backend
 
-Express and MongoDB backend that receives signed Gitea issue webhooks, classifies issues with a local Ollama model by default (or OpenAI when selected), and applies existing repository labels and open milestones through the Gitea API.
+Spring Boot and MongoDB backend for project management and signed Gitea issue webhooks. Open issues are classified with Ollama by default or OpenAI when selected, then updated with existing repository labels and open milestones.
 
 ## Requirements
 
-- Node.js 18 or newer (Node 20+ recommended)
+- Java 21 or newer
+- Maven 3.9 or newer
 - MongoDB running locally or a MongoDB Atlas URI
 - Gitea with repository issue read/write access
-- Ollama and a downloaded model for local AI classification; no model API key is needed
+- Ollama and a downloaded model for local AI classification, unless OpenAI is selected
 
 ## Configure
 
-Create `backend/.env` and set:
+Copy `backend/.env.example` to `backend/.env`, then set the Gitea token, repository owner and name, and webhook secret. Keep `backend/.env` private; it is ignored by Git.
 
 ```env
 PORT=3001
 MONGODB_URI=mongodb://127.0.0.1:27017/issue_tracker
 GITEA_BASE_URL=http://localhost:3000
 GITEA_TOKEN=your_gitea_access_token
+GITEA_REPOSITORY_OWNER=your_gitea_username_or_org
+GITEA_REPOSITORY_NAME=your_repository_name
 GITEA_WEBHOOK_SECRET=your_long_random_webhook_secret
 AI_PROVIDER=ollama
 OLLAMA_BASE_URL=http://localhost:11434
 OLLAMA_MODEL=gemma4:e2b
+OPENAI_API_KEY=
+OPENAI_MODEL=gpt-4o-mini
 ```
 
-Install Ollama for Windows from [ollama.com/download](https://ollama.com/download), start the Ollama app, then download the configured model from PowerShell:
+Install Ollama for Windows from [ollama.com/download](https://ollama.com/download) and run `ollama pull gemma4:e2b` for local classification. For OpenAI, set `AI_PROVIDER=openai` and configure `OPENAI_API_KEY` and `OPENAI_MODEL`.
+
+## Start
+
+From the project root, run:
 
 ```powershell
-ollama pull gemma4:e2b
-ollama list
+cd backend
+.\run.ps1
 ```
 
-The first model download is several gigabytes. Ollama runs the model on your computer; generation speed depends on available memory and hardware. The local API listens on `http://localhost:11434` by default.
+The script uses the project's local Maven cache and loads `backend/.env`. Stop it with `Ctrl+C`.
 
-The Gitea token needs permission to read repository labels and milestones and write issue updates. Create it from Gitea **User Settings → Applications**. Choose a long random webhook secret yourself and enter the same value in `.env` and the Gitea webhook form. Never commit `.env` or share its contents.
+The app listens on `http://localhost:3001`. Check `http://localhost:3001/api/health`.
 
-### Optional OpenAI provider
-
-To use OpenAI instead of Ollama, set `AI_PROVIDER=openai`, then configure `OPENAI_API_KEY` and `OPENAI_MODEL`. OpenAI API usage is billed separately from ChatGPT and requires an active API credit balance.
-
-### Start the backend
-
-```powershell
-npm install
-npm run dev
-```
-
-The server waits for MongoDB before listening. Check `http://localhost:3001/api/health`.
-
-## Configure Gitea webhook
+## Gitea webhook
 
 In the target repository, open **Settings → Webhooks → Add Webhook → Gitea** and set:
 
 - Target URL: `http://host.docker.internal:3001/api/webhooks/gitea` when Gitea runs in Docker and the backend runs directly on Windows
 - POST Content Type: `application/json`
 - Secret: the same value as `GITEA_WEBHOOK_SECRET`
-- Trigger: **Issue Events**; enable opened, edited, reopened, and closed
+- Trigger: **Issue Events**; enable opened, edited, reopened, closed, and deleted. Also enable issue assignment, label, milestone, and comment events so those changes are mirrored too.
 - Active: enabled
 
-The receiver verifies the raw request body using Gitea's HMAC-SHA256 signature header. Opened, edited, and reopened issues are stored/upserted by repository and issue number, then classified. Closed issues are recorded but not reclassified. Unsupported events/actions are acknowledged and ignored.
+If Gitea runs in Docker and its delivery log reports an egress-policy denial, allow the host address and backend port in Gitea's persistent `app.ini` under `[security] ALLOWED_HOST_LIST`, then restart Gitea. Use the current Docker host address; it can change between setups. The webhook URL must remain reachable from inside the Gitea container.
 
-Gitea restricts webhooks from calling private host addresses. If its delivery log reports an egress-policy denial, add the resolved Docker host IP and backend port to `[security] ALLOWED_HOST_LIST` in Gitea's persistent `app.ini`, then restart Gitea. For this local setup the entry is `192.168.65.254:3001`; it may need updating if Docker assigns a different host IP. See [Gitea's egress allowlist settings](https://docs.gitea.com/administration/config-cheat-sheet/).
+The receiver verifies Gitea's HMAC-SHA256 signature on the raw request body. Opened, edited, and reopened issues are upserted by repository and issue number, then classified. Closed issues are recorded but not reclassified. Unsupported events and actions are acknowledged and ignored.
+
+To import existing issues and comments for the configured repository into MongoDB, call `POST /api/sync/gitea` after configuring `GITEA_REPOSITORY_OWNER` and `GITEA_REPOSITORY_NAME`. The import is idempotent and reconciles deleted issues and comments. Webhooks keep later creates, edits, closes, reopens, deletes, assignments, labels, milestones, and issue comments in sync.
 
 ## Triage behavior
 
-For an open issue, the backend fetches the repository's existing labels and open milestones, asks the selected AI provider to choose only from those options, validates the returned names against Gitea's options, applies the selected labels/milestone through Gitea's API, then stores the result in MongoDB. Ollama uses its local `/api/chat` endpoint with JSON response mode. If Ollama is not running or the configured model is missing, the issue is stored with triage status `failed` and Gitea can retry the delivery.
+The backend fetches repository labels and open milestones, asks the selected AI provider to choose only from those options, validates the response, applies the selected labels and milestone through Gitea's API, and stores the result in MongoDB. A failed classification is stored with triage status `failed` and returns an error so Gitea can retry.
 
-The model receives the issue title, description, and available label/milestone names. Configure repository labels and milestones before testing. The model may make imperfect suggestions; review early assignments and tune the prompt/rules before relying on unattended triage.
-
-## Current API
+## API
 
 | Method | Path | Purpose |
 | --- | --- | --- |
 | GET | `/api/health` | Backend and MongoDB status |
+| GET | `/api/issues` | List issues stored from Gitea |
+| GET | `/api/issues/{owner}/{repository}/{number}/comments` | List MongoDB-stored comments for an issue |
+| POST | `/api/sync/gitea` | Import all existing issues from the configured Gitea repository |
 | GET | `/api/projects` | List projects |
 | GET | `/api/projects/:id` | Get a project |
 | POST | `/api/projects` | Create a project |
@@ -80,4 +79,4 @@ The model receives the issue title, description, and available label/milestone n
 | DELETE | `/api/projects/:id` | Delete a project |
 | POST | `/api/webhooks/gitea` | Receive signed Gitea issue and pull request webhooks |
 
-Issues are stored in the MongoDB `issues` collection with repository, number, text, current status, selected labels/milestone, and triage state. The unique repository/number index makes repeated webhook deliveries idempotent.
+Project and issue data stay in MongoDB's `projects` and `issues` collections. A unique repository and issue number index keeps repeated webhook deliveries idempotent.
